@@ -8,14 +8,18 @@ always mount an input directory).
 Method: exact solver, bitmask sets.
   - drop empty sets, dedupe, drop dominated sets (A subset of B -> drop A)
   - -1 iff some element is in no set
+  - forced propagation: an element in exactly one set forces that set
   - greedy cover for an upper bound
-  - lower bound: ceil(remaining / largest set) and sum-of-largest-sets
+  - lower bounds: ceil(remaining / largest set), sum-of-largest-sets, and a
+    packing bound (elements pairwise sharing no set each need their own)
   - iterative deepening DFS from the lower bound upward, branching on the
     uncovered element with the fewest covering sets, candidates ordered by
-    new coverage, with a transposition table of proven failures
+    new coverage, a per-node best-coverage prune, and a transposition table
+    of proven failures
 Python 3.13, standard library only, deterministic.
 """
 
+import math
 import os
 import sys
 
@@ -46,50 +50,209 @@ def solve_one(U, masks):
     if len(masks) == 1:
         return 1
 
-    # Element -> list of set masks containing it.
+    # Forced propagation: an element covered by exactly one set forces it.
+    forced = 0
+    rem = full
+    cur = masks
+    while True:
+        cover_count = [0] * U
+        cover_set = [0] * U
+        for m in cur:
+            mm = m & rem
+            while mm:
+                lsb = mm & -mm
+                e = lsb.bit_length() - 1
+                cover_count[e] += 1
+                cover_set[e] = m
+                mm ^= lsb
+        forced_sets = set()
+        m = rem
+        while m:
+            lsb = m & -m
+            e = lsb.bit_length() - 1
+            if cover_count[e] == 1:
+                forced_sets.add(cover_set[e])
+            m ^= lsb
+        if not forced_sets:
+            break
+        forced += len(forced_sets)
+        for s in forced_sets:
+            rem &= ~s
+        cur = [m for m in cur if m & rem]
+        if rem == 0:
+            return forced
+        # Re-drop sets dominated within what is left to cover.
+        order = sorted(cur, key=lambda m: -(m & rem).bit_count())
+        kept2 = []
+        for m in order:
+            mr = m & rem
+            dominated = False
+            for k in kept2:
+                if mr | (k & rem) == (k & rem):
+                    dominated = True
+                    break
+            if not dominated:
+                kept2.append(m)
+        cur = kept2
+    masks = cur
+
+    # Element -> list of set masks containing it (within rem).
     elem_sets = [[] for _ in range(U)]
     for m in masks:
-        mm = m
+        mm = m & rem
         while mm:
             lsb = mm & -mm
             elem_sets[lsb.bit_length() - 1].append(m)
             mm ^= lsb
 
-    # Greedy upper bound on the full universe.
-    rem = full
+    # Greedy upper bound on what is left.
+    r = rem
     ub = 0
-    while rem:
+    while r:
         best = 0
         best_cov = 0
         for m in masks:
-            c = (m & rem).bit_count()
+            c = (m & r).bit_count()
             if c > best_cov:
                 best_cov = c
                 best = m
-        rem &= ~best
+        r &= ~best
         ub += 1
 
-    # Lower bounds on the full universe.
-    maxsize = 0
+    # Lower bounds on what is left.
     sizes = []
     for m in masks:
-        c = m.bit_count()
+        c = (m & rem).bit_count()
         if c:
             sizes.append(c)
-            if c > maxsize:
-                maxsize = c
     sizes.sort(reverse=True)
-    lb = (U + maxsize - 1) // maxsize
+    maxsize = sizes[0]
+    rem_n = rem.bit_count()
+    lb = (rem_n + maxsize - 1) // maxsize
     total = 0
     for i, c in enumerate(sizes):
         total += c
-        if total >= U:
+        if total >= rem_n:
             if i + 1 > lb:
                 lb = i + 1
             break
 
+    # Packing bound: elements pairwise sharing no set each need their own.
+    compat = {}
+    m = rem
+    while m:
+        lsb = m & -m
+        e = lsb.bit_length() - 1
+        c = 0
+        for s in elem_sets[e]:
+            c |= s
+        compat[e] = c & rem
+        m ^= lsb
+    for key in (0, 1):
+        rest = rem
+        packing = 0
+        while rest:
+            best_e = -1
+            best_n = None
+            mm = rest
+            while mm:
+                lsb = mm & -mm
+                e = lsb.bit_length() - 1
+                if key == 0:
+                    n = (compat[e] & rest).bit_count()
+                else:
+                    n = len(elem_sets[e])
+                if best_n is None or n < best_n:
+                    best_n = n
+                    best_e = e
+                    if n <= 1:
+                        break
+                mm ^= lsb
+            packing += 1
+            rest &= ~compat[best_e]
+        if packing > lb:
+            lb = packing
+
+    # Primal-dual lower bound (fractional packing): raise the dual weights
+    # of uncovered elements uniformly until a set goes tight; the dual sum
+    # stays feasible (no set's weights sum past 1), so its ceiling is a
+    # valid lower bound. Cheap; take the max with the other bounds.
+    slists = []
+    for m in masks:
+        mm = m & rem
+        lst = []
+        while mm:
+            lsb = mm & -mm
+            lst.append(lsb.bit_length() - 1)
+            mm ^= lsb
+        if lst:
+            slists.append(lst)
+    y = [0.0] * U
+    uncovered = [False] * U
+    m = rem
+    while m:
+        lsb = m & -m
+        uncovered[lsb.bit_length() - 1] = True
+        m ^= lsb
+    n_unc = rem_n
+    for _ in range(64):
+        if n_unc == 0:
+            break
+        best_delta = None
+        for lst in slists:
+            ssum = 0.0
+            n = 0
+            for e in lst:
+                ssum += y[e]
+                if uncovered[e]:
+                    n += 1
+            if n:
+                d = (1.0 - ssum) / n
+                if d < 0.0:
+                    d = 0.0
+                if best_delta is None or d < best_delta:
+                    best_delta = d
+        if best_delta is None:
+            break
+        if best_delta > 0.0:
+            for e in range(U):
+                if uncovered[e]:
+                    y[e] += best_delta
+        best_lst = None
+        best_cov = 0
+        for lst in slists:
+            cov = 0
+            ssum = 0.0
+            for e in lst:
+                ssum += y[e]
+                if uncovered[e]:
+                    cov += 1
+            if cov > best_cov and ssum >= 1.0 - 1e-9:
+                best_cov = cov
+                best_lst = lst
+        if best_lst is None:
+            break
+        for e in best_lst:
+            if uncovered[e]:
+                uncovered[e] = False
+                n_unc -= 1
+    pd_lb = math.ceil(sum(y) - 1e-6)
+    if pd_lb > lb:
+        lb = pd_lb
+
     if lb >= ub:
-        return ub
+        return forced + ub
+
+    # Sets sorted by size desc, with sizes: the per-node bound loop can stop
+    # early once a set's own size cannot beat the best coverage found.
+    masks_by_size = sorted(masks, key=lambda m: -m.bit_count())
+    sizes_by_size = [m.bit_count() for m in masks_by_size]
+    # Elements in order of fewest covering sets: the branch element is the
+    # first of this order still uncovered (covering counts are static).
+    elem_order = sorted(
+        (e for e in range(U) if (rem >> e) & 1),
+        key=lambda e: len(elem_sets[e]),
+    )
 
     # Iterative deepening DFS. Memo: rem -> greatest depth proven unsolvable.
     failed = {}
@@ -100,22 +263,28 @@ def solve_one(U, masks):
             return True
         if depth == 0:
             return False
-        if rem.bit_count() > depth * maxsize_local:
+        rem_n = rem.bit_count()
+        if rem_n > depth * maxsize_local:
             return False
         fd = failed.get(rem)
         if fd is not None and fd >= depth:
             return False
+        # Stronger per-node bound: best any one set can still cover.
+        best_cov = 0
+        for i, s in enumerate(masks_by_size):
+            if sizes_by_size[i] <= best_cov:
+                break
+            c = (s & rem).bit_count()
+            if c > best_cov:
+                best_cov = c
+        if rem_n > depth * best_cov:
+            return False
         # Branch on the uncovered element with the fewest covering sets.
         best_cands = None
-        m = rem
-        while m:
-            lsb = m & -m
-            cands = elem_sets[lsb.bit_length() - 1]
-            if best_cands is None or len(cands) < len(best_cands):
-                best_cands = cands
-                if len(cands) <= 1:
-                    break
-            m ^= lsb
+        for e in elem_order:
+            if (rem >> e) & 1:
+                best_cands = elem_sets[e]
+                break
         scored = sorted(
             (((s & rem).bit_count(), s) for s in best_cands), reverse=True
         )
@@ -128,9 +297,9 @@ def solve_one(U, masks):
         return False
 
     for k in range(lb, ub):
-        if dfs(full, k):
-            return k
-    return ub
+        if dfs(rem, k):
+            return forced + k
+    return forced + ub
 
 
 def main():

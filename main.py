@@ -10,12 +10,13 @@ Method: exact solver, bitmask sets.
   - -1 iff some element is in no set
   - forced propagation: an element in exactly one set forces that set
   - greedy cover for an upper bound
-  - lower bounds: ceil(remaining / largest set), sum-of-largest-sets, and a
-    packing bound (elements pairwise sharing no set each need their own)
+  - lower bounds: ceil(remaining / largest set), sum-of-largest-sets, a
+    packing bound (elements pairwise sharing no set each need their own),
+    and a primal-dual fractional-packing bound
   - iterative deepening DFS from the lower bound upward, branching on the
     uncovered element with the fewest covering sets, candidates ordered by
-    new coverage, a per-node best-coverage prune, and a transposition table
-    of proven failures
+    new coverage with dominated candidates skipped, a direct cover test at
+    depth 1, and a transposition table of proven failures
 Python 3.13, standard library only, deterministic.
 """
 
@@ -243,66 +244,76 @@ def solve_one(U, masks):
     if lb >= ub:
         return forced + ub
 
-    # Sets sorted by size desc, with sizes: the per-node bound loop can stop
-    # early once a set's own size cannot beat the best coverage found.
-    masks_by_size = sorted(masks, key=lambda m: -m.bit_count())
-    sizes_by_size = [m.bit_count() for m in masks_by_size]
     # Elements in order of fewest covering sets: the branch element is the
     # first of this order still uncovered (covering counts are static).
     elem_order = sorted(
         (e for e in range(U) if (rem >> e) & 1),
         key=lambda e: len(elem_sets[e]),
     )
+    elem_bit = [1 << e for e in range(U)]
 
     # Iterative deepening DFS. Memo: rem -> greatest depth proven unsolvable.
     failed = {}
     maxsize_local = maxsize
 
-    def dfs(rem, depth):
+    # Default-arg binding: closure lookups become fast locals.
+    def dfs(rem, depth, _get=failed.get, _eo=elem_order, _eb=elem_bit,
+            _es=elem_sets, _max=maxsize_local):
         if rem == 0:
             return True
         if depth == 0:
             return False
         rem_n = rem.bit_count()
-        if rem_n > depth * maxsize_local:
+        if rem_n > depth * _max:
             return False
-        fd = failed.get(rem)
+        fd = _get(rem)
         if fd is not None and fd >= depth:
             return False
-        # Stronger per-node bound: best any one set can still cover.
-        best_cov = 0
-        for i, s in enumerate(masks_by_size):
-            if sizes_by_size[i] <= best_cov:
-                break
-            c = (s & rem).bit_count()
-            if c > best_cov:
-                best_cov = c
-        if rem_n > depth * best_cov:
-            return False
         # Branch on the uncovered element with the fewest covering sets.
-        best_cands = None
-        for e in elem_order:
-            if (rem >> e) & 1:
-                best_cands = elem_sets[e]
+        cands = None
+        for e in _eo:
+            if rem & _eb[e]:
+                cands = _es[e]
                 break
-        scored = sorted(
-            (((s & rem).bit_count(), s) for s in best_cands), reverse=True
-        )
-        # A candidate whose new coverage is contained in another candidate's
-        # can be skipped: both contain the branch element, and swapping in
-        # the larger one never breaks a cover of the same size. Scored is
-        # coverage-desc, so a dominated candidate is only dominated by an
-        # earlier one.
-        tried = []
-        for _, s in scored:
-            cov_mask = s & rem
-            if any(cov_mask | k == k for k in tried):
-                continue
-            tried.append(cov_mask)
-            if dfs(rem & ~s, depth - 1):
+        if depth == 1:
+            # One set left: it must cover everything still uncovered, so
+            # only a set holding the branch element can do it; test each
+            # candidate directly instead of recursing.
+            for s in cands:
+                if (s & rem) == rem:
+                    return True
+            if fd is None or depth > fd:
+                failed[rem] = depth
+            return False
+        if len(cands) == 1:
+            if dfs(rem & ~cands[0], depth - 1):
                 return True
-        prev = failed.get(rem)
-        if prev is None or depth > prev:
+        else:
+            # Coverage-desc order; each candidate's new-coverage mask is
+            # computed once and reused by the dominance check below.
+            scored = sorted(
+                [((m := s & rem).bit_count(), m, s) for s in cands],
+                reverse=True,
+            )
+            # A candidate whose new coverage is contained in another
+            # candidate's can be skipped: both contain the branch element,
+            # and swapping in the larger one never breaks a cover of the
+            # same size. Scored is coverage-desc, so a dominated candidate
+            # is only dominated by an earlier one.
+            tried = []
+            for _, cov_mask, s in scored:
+                dom = False
+                for k in tried:
+                    if cov_mask | k == k:
+                        dom = True
+                        break
+                if dom:
+                    continue
+                tried.append(cov_mask)
+                if dfs(rem & ~s, depth - 1):
+                    return True
+        # fd is still current: no descendant touches failed[rem].
+        if fd is None or depth > fd:
             failed[rem] = depth
         return False
 

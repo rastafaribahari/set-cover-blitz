@@ -288,7 +288,17 @@ def solve_one(U, masks):
         scored = sorted(
             (((s & rem).bit_count(), s) for s in best_cands), reverse=True
         )
+        # A candidate whose new coverage is contained in another candidate's
+        # can be skipped: both contain the branch element, and swapping in
+        # the larger one never breaks a cover of the same size. Scored is
+        # coverage-desc, so a dominated candidate is only dominated by an
+        # earlier one.
+        tried = []
         for _, s in scored:
+            cov_mask = s & rem
+            if any(cov_mask | k == k for k in tried):
+                continue
+            tried.append(cov_mask)
             if dfs(rem & ~s, depth - 1):
                 return True
         prev = failed.get(rem)
